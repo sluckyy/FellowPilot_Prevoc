@@ -1,0 +1,70 @@
+name: Move users to FellowPilot
+
+# Step 1 (probe): read-only counts of what would move from this site to the main FellowPilot site. Prints no
+# personal details. Later steps will be added once the size and approach are agreed.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: probe (counts only)
+        type: choice
+        options: [probe]
+        default: probe
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AZURE_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID || '5abe5757-757e-44b6-8257-f082239fb0a9' }}
+  AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID || '73127c6e-f145-485b-aca3-9acd217aef4c' }}
+  AZURE_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID || 'baaab4c0-90a6-455f-9a75-2b9c83ea7763' }}
+  RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-fellowpilot-prevoc-beta' }}
+  BOOTSTRAP_VAULT: ${{ vars.BOOTSTRAP_VAULT || 'fpprevoc-boot-f6dc80' }}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    environment: beta
+    steps:
+      - name: Sign in to Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ env.AZURE_CLIENT_ID }}
+          tenant-id: ${{ env.AZURE_TENANT_ID }}
+          subscription-id: ${{ env.AZURE_SUBSCRIPTION_ID }}
+      - name: Open database firewall
+        id: fw
+        run: |
+          host=$(az postgres flexible-server list -g "$RESOURCE_GROUP" --query "[0].fullyQualifiedDomainName" -o tsv)
+          echo "host=$host" >> "$GITHUB_OUTPUT"; echo "server=$(cut -d. -f1 <<<"$host")" >> "$GITHUB_OUTPUT"
+          ip=$(curl -fsS https://api.ipify.org)
+          az postgres flexible-server firewall-rule create -g "$RESOURCE_GROUP" --server-name "$(cut -d. -f1 <<<"$host")" --name "gh-move-${{ github.run_id }}" --start-ip-address "$ip" --end-ip-address "$ip" -o none
+      - name: Counts
+        env:
+          GH_PG_ADMIN: ${{ secrets.POSTGRES_ADMIN_PASSWORD }}
+        run: |
+          export PGPASSWORD="${GH_PG_ADMIN:-$(az keyvault secret show --vault-name "$BOOTSTRAP_VAULT" -n postgres-admin-password --query value -o tsv)}"
+          echo "::add-mask::$PGPASSWORD"
+          command -v psql >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client >/dev/null)
+          conn="host=${{ steps.fw.outputs.host }} port=5432 dbname=fellowpilot user=fpadmin sslmode=require options='-c default_transaction_read_only=on'"
+          q() { psql "$conn" -At -F ' | ' -c "$1" 2>&1 | head -30; }
+          echo "=== totals"
+          for t in app_user consent answer goal_plan reflection streak_pause team team_member flag event item_signoff achievement_award season; do
+            n=$(psql "$conn" -At -c "SELECT count(*) FROM $t" 2>/dev/null || echo "-"); echo "$t: $n"
+          done
+          echo "=== users"
+          q "SELECT count(*) AS users, count(*) FILTER (WHERE u.last_seen_at > now() - interval '30 days') AS active_30d, count(*) FILTER (WHERE EXISTS (SELECT 1 FROM answer a WHERE a.user_id = u.id)) AS answered_any, min(u.created_at)::date, max(u.created_at)::date FROM app_user u WHERE u.deleted_at IS NULL" 
+          echo "=== email domains (no addresses)"
+          q "SELECT split_part(lower(p.email), '@', 2), count(*) FROM user_profile p JOIN app_user u ON u.id = p.user_id WHERE u.deleted_at IS NULL GROUP BY 1 ORDER BY 2 DESC"
+          echo "=== roles / levels"
+          q "SELECT roles::text, pgy_level, count(*) FROM app_user WHERE deleted_at IS NULL GROUP BY 1,2 ORDER BY 3 DESC"
+          echo "=== answers per user"
+          q "SELECT width_bucket(n, 0, 200, 4) AS bucket, count(*) FROM (SELECT user_id, count(*) n FROM answer GROUP BY 1) x GROUP BY 1 ORDER BY 1"
+          echo "=== app_user columns"
+          q "SELECT string_agg(column_name, ', ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'app_user'"
+          echo "=== reflection key check (not decrypted)"
+          q "SELECT count(*), min(octet_length(body_enc)), max(octet_length(body_enc)) FROM reflection"
+      - name: Close database firewall
+        if: always() && steps.fw.outputs.server != ''
+        run: az postgres flexible-server firewall-rule delete -g "$RESOURCE_GROUP" --server-name "${{ steps.fw.outputs.server }}" --name "gh-move-${{ github.run_id }}" --yes -o none

@@ -64,7 +64,7 @@ jobs:
           echo "=== app_user columns"
           q "SELECT string_agg(column_name, ', ' ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name = 'app_user'"
           echo "=== account fingerprints (sha256 of the lower-cased email; no addresses)"
-          q "SELECT encode(sha256(convert_to(lower(p.email), 'UTF8')), 'hex'), coalesce(u.pgy_level, '-'), (SELECT count(*) FROM goal_plan g WHERE g.user_id = u.id), (SELECT count(*) FROM answer a WHERE a.user_id = u.id) FROM user_profile p JOIN app_user u ON u.id = p.user_id WHERE u.deleted_at IS NULL ORDER BY 1"
+          q "SELECT encode(sha256(convert_to(lower(p.email), 'UTF8')), 'hex'), coalesce(u.pgy_level::text, '-'), (SELECT count(*) FROM goal_plan g WHERE g.user_id = u.id), (SELECT count(*) FROM answer a WHERE a.user_id = u.id) FROM user_profile p JOIN app_user u ON u.id = p.user_id WHERE u.deleted_at IS NULL ORDER BY 1"
           echo "=== reflection key check (not decrypted)"
           q "SELECT count(*), min(octet_length(body_enc)), max(octet_length(body_enc)) FROM reflection"
       - name: Close database firewall
